@@ -1,0 +1,14 @@
+{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "dependencies": {
+        "linux-command": "^1.22.0",
+      },
+    },
+  },
+  "packages": {
+    "linux-command": ["linux-command@1.22.0", "", {}, "sha512-pa70q8M6x8b4DiNsamBLgKIWXTrPi11VXixRI5LyTBneQvDmaRZtTYvIQMVhFJsmWo1SxjOBp4z+f/18IIkAnQ=="],
+  }
+}
