@@ -1,14 +1,16 @@
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::io::Read;
 
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
-use include_dir::{Dir, include_dir};
 use md_tui::parser::parse_markdown;
 use serde::Deserialize;
 
-const EMBEDDED_DATA_JSON: &str = include_str!("../node_modules/linux-command/dist/data.json");
-static EMBEDDED_COMMAND_DIR: Dir<'_> =
-    include_dir!("$CARGO_MANIFEST_DIR/node_modules/linux-command/command");
+static EMBEDDED_DATA_JSON_ZST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded-data.json.zst"));
+static EMBEDDED_COMMANDS_TAR_ZST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded-commands.tar.zst"));
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommandDoc {
@@ -47,6 +49,8 @@ pub struct AppState {
     pub preview_scroll: u16,
     pub preview_hits: Vec<u16>,
     pub preview_hit_idx: usize,
+    commands_cache: Option<HashMap<String, String>>,
+    preview_loaded_p: String,
     pub preview_render_width: u16,
     pub doc_render_width: u16,
     pub should_quit: bool,
@@ -79,6 +83,8 @@ impl AppState {
             preview_scroll: 0,
             preview_hits: Vec::new(),
             preview_hit_idx: 0,
+            commands_cache: None,
+            preview_loaded_p: String::new(),
             preview_render_width: 80,
             doc_render_width: 100,
             should_quit: false,
@@ -166,15 +172,22 @@ impl AppState {
         let Some(item) = self.selected_item().cloned() else {
             self.preview_title = "预览".to_string();
             self.preview_content.clear();
+            self.preview_loaded_p.clear();
             self.preview_scroll = 0;
             self.preview_hits.clear();
             self.preview_hit_idx = 0;
             return;
         };
         self.preview_title = format!("预览: {} ({})", item.n, item.p);
-        self.preview_content = load_md_content(&item.p)
-            .map(str::to_owned)
+        if item.p == self.preview_loaded_p && !self.preview_content.is_empty() {
+            self.preview_scroll = 0;
+            self.rebuild_preview_hits();
+            return;
+        }
+        self.preview_content = self
+            .load_md_content(&item.p)
             .unwrap_or_else(|| format!("读取内嵌文档失败: {}", item.p));
+        self.preview_loaded_p = item.p;
         self.preview_scroll = 0;
         self.rebuild_preview_hits();
     }
@@ -227,9 +240,9 @@ impl AppState {
             self.status = "没有可打开的项目".to_string();
             return;
         };
-        if let Some(content) = load_md_content(&item.p) {
+        if let Some(content) = self.load_md_content(&item.p) {
             self.doc_title = format!("{} - {}", item.n, item.p);
-            self.doc_content = content.to_owned();
+            self.doc_content = content;
             self.doc_scroll = 0;
             self.mode = Mode::Doc;
             self.status = "文档模式: j/k 滚动, gg/G 首尾, n/N 跳匹配, q/Esc 返回".to_string();
@@ -397,11 +410,34 @@ impl AppState {
             .unwrap_or(*hits.last().unwrap_or(&0));
         self.doc_scroll = prev;
     }
+
+    fn load_md_content(&mut self, p: &str) -> Option<String> {
+        if self.commands_cache.is_none() {
+            self.commands_cache = match load_commands_map() {
+                Ok(map) => Some(map),
+                Err(_) => Some(HashMap::new()),
+            };
+        }
+
+        let trimmed = p.trim_matches('/');
+        let rel = format!("{trimmed}.md");
+        self.commands_cache
+            .as_ref()?
+            .get(&rel)
+            .cloned()
+    }
 }
 
 fn load_items() -> Result<Vec<CommandDoc>> {
+    let mut decoder = zstd::stream::read::Decoder::new(EMBEDDED_DATA_JSON_ZST)
+        .context("data.json zst 解压器创建失败")?;
+    let mut json = String::new();
+    decoder
+        .read_to_string(&mut json)
+        .context("data.json zst 解压为字符串失败")?;
+
     let commands: std::collections::BTreeMap<String, CommandDoc> =
-        serde_json::from_str(EMBEDDED_DATA_JSON).context("解析内嵌 data.json 失败")?;
+        serde_json::from_str(&json).context("解析内嵌 data.json 失败")?;
     Ok(commands.into_values().collect())
 }
 
@@ -461,10 +497,36 @@ fn is_subsequence(text: &str, pattern: &str) -> bool {
     false
 }
 
-fn load_md_content(p: &str) -> Option<&'static str> {
-    let trimmed = p.trim_matches('/');
-    let rel = format!("{trimmed}.md");
-    EMBEDDED_COMMAND_DIR
-        .get_file(rel.as_str())
-        .and_then(|file| file.contents_utf8())
+fn load_commands_map() -> Result<HashMap<String, String>> {
+    let decoder = zstd::stream::read::Decoder::new(EMBEDDED_COMMANDS_TAR_ZST)
+        .context("commands.tar.zst 解压器创建失败")?;
+    let mut archive = tar::Archive::new(decoder);
+
+    let mut out = HashMap::new();
+    for entry in archive.entries().context("读取 tar 入口失败")? {
+        let mut entry = entry.context("解析 tar entry 失败")?;
+        let path = entry
+            .path()?
+            .to_string_lossy()
+            .to_string();
+
+        // build.rs 中的 tar 名称是“相对 command/ 的路径”，这里基本可直接作为 key。
+        // 仍保留一个健壮性处理，避免出现 `./foo.md` 或 `command/foo.md` 这类前缀。
+        let key = path
+            .strip_prefix("./")
+            .or_else(|| path.strip_prefix("command/"))
+            .unwrap_or(path.as_str());
+
+        if !key.ends_with(".md") {
+            continue;
+        }
+
+        let mut buf = String::new();
+        entry
+            .read_to_string(&mut buf)
+            .with_context(|| format!("读取 tar 文件失败: {}", key))?;
+        out.insert(key.to_string(), buf);
+    }
+
+    Ok(out)
 }
